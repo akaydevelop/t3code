@@ -1,0 +1,20 @@
+// @ts-nocheck -- throwaway e2e proof, #70063: one malformed stored row and the thread list, real desktop app
+import { it } from "vite-plus/test"; import { A, D, FS, M, P, W, app, out, sleep, until } from "./e2eFive.ts";
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite"), X = "orchestration_v2_projection_", TITLES = ["Billing page", "Pricing page", "Sign-in checklist", "Release notes", "Weekly report", "Search box"], B = "Billing page";
+it("damaged rows", async () => {
+  D.os(); W.dropGitEnv(); D.build(D.LABEL); const seed = D.tmp("seed"), proj = D.gitRepo(P.join(seed, "acme")), settings = { automaticGitFetchInterval: 0, providerInstances: D.acp() }, ids = {};
+  { const a = await app(seed, proj, settings); for (const t of TITLES) ids[t] = await a.launch(t, "e2e", "reply-1", `Look at ${t}`); for (const t of TITLES) await until(() => a.over(ids[t], 0), 60_000, "seed " + t); await sleep(1500); await a.quit(); }
+  const DAMAGE = { control: null, row: `update ${X}threads set payload_json='{' where thread_id=?`, date: `update ${X}runs set requested_at='never' where thread_id=?`, provider: `update ${X}provider_threads set payload_json='{' where thread_id=?`, message: `update ${X}messages set payload_json='{' where thread_id=?`, project: "update projection_projects set scripts_json='{'" };
+  const db = (home, f) => { const d = new DatabaseSync(P.join(home, "userdata", "statev2.sqlite"), { timeout: 8000 }); try { return f(d); } finally { d.close(); } };
+  const start = async (name, damage) => { const root = D.tmp(name), home = P.join(root, "home"); FS.cpSync(P.join(seed, "home"), home, { recursive: true }); for (const f of FS.readdirSync(P.join(home, "userdata"))) if (/^server-(runtime|owner)/.test(f)) FS.rmSync(P.join(home, "userdata", f), { force: true });
+    if (damage) out(`${name}: rows damaged ${db(home, (d) => damage.includes("?") ? d.prepare(damage).run(ids[B]).changes : d.prepare(damage).run().changes)}`); const a = await A.start(root, settings); await a.page.emulateMedia({ colorScheme: "light" }); return a; };
+  const text = async (a) => (await a.page.evaluate(() => document.body.innerText)).replace(/\s*\n+\s*/g, " / "), seen = async (a) => { const t = await text(a); return TITLES.filter((x) => t.includes(x)); };
+  // a healthy thread is deleted alone, and in the same moment as the damaged one changes
+  for (const together of [false, true]) await A.guard(`delete ${together}`, async () => { const name = together ? "delete-together" : "delete-alone", a = await start(name, null); let subs = 0, deleted = 0, ws; try {
+    ws = await W.connect(a.home, a.origin); a.page.on("websocket", (w) => { w.on("framesent", (f) => { if (/subscribeShell/i.test(String(f.payload))) subs++; }); w.on("framereceived", (f) => { const x = String(f.payload); if (/thread\.removed/.test(x) && /"deleted":true/.test(x)) deleted++; }); }); await a.page.reload(); await until(async () => (await seen(a)).length === 6, 15_000); await sleep(1500);
+    const cmd = (type, t) => ws.call("orchestration.dispatchCommand", { type, commandId: W.uid(), threadId: ids[t] }).then(() => "ok", (e) => String(e).slice(0, 160)), see = async (w) => { const s = await seen(a); out(`RESULT ${name}, ${w}: listed ${s.length}, missing ${TITLES.filter((x) => !s.includes(x)).join(", ") || "none"} | subscriptions ${subs}, deletions sent ${deleted}`); };
+    await see("open"); db(a.home, (d) => d.exec(`create trigger zz_damage after update on ${X}threads when new.thread_id='${ids[B]}' and json_valid(new.payload_json) begin ${DAMAGE.row.replace("?", `'${ids[B]}'`)}; end`));
+    const r = together ? await Promise.all([cmd("thread.settle", B), cmd("thread.delete", "Pricing page"), cmd("thread.settle", "Release notes")]) : [await cmd("thread.settle", B), await cmd("thread.delete", "Pricing page")]; await sleep(4000); await see(`damaged thread changed, healthy one deleted (${r.join(" / ")})`); await D.png(`${D.LABEL}-win-${name}`, await a.page.screenshot()); await a.page.reload(); await sleep(5000); await see("after a reload");
+  } finally { ws?.close(); await a.close(); } });
+  out("done");
+}, 1_800_000);
