@@ -1,0 +1,26 @@
+// @ts-nocheck -- throwaway e2e proof, #70063: one malformed stored row and the thread list, real desktop app
+import { it } from "vite-plus/test"; import { A, D, FS, M, P, W, app, out, sleep, until } from "./e2eFive.ts";
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite"), X = "orchestration_v2_projection_", TITLES = ["Billing page", "Pricing page", "Sign-in checklist", "Release notes", "Weekly report", "Search box"], B = "Billing page";
+it("damaged rows", async () => {
+  D.os(); W.dropGitEnv(); D.build(D.LABEL); const seed = D.tmp("seed"), proj = D.gitRepo(P.join(seed, "acme")), settings = { automaticGitFetchInterval: 0, providerInstances: D.acp() }, ids = {};
+  { const a = await app(seed, proj, settings); for (const t of TITLES) ids[t] = await a.launch(t, "e2e", "reply-1", `Look at ${t}`); for (const t of TITLES) await until(() => a.over(ids[t], 0), 60_000, "seed " + t); await sleep(1500); await a.quit(); }
+  const DAMAGE = { control: null, row: `update ${X}threads set payload_json='{' where thread_id=?`, date: `update ${X}runs set requested_at='never' where thread_id=?`, provider: `update ${X}provider_threads set payload_json='{' where thread_id=?`, message: `update ${X}messages set payload_json='{' where thread_id=?`, project: "update projection_projects set scripts_json='{'" };
+  const db = (home, f) => { const d = new DatabaseSync(P.join(home, "userdata", "statev2.sqlite"), { timeout: 8000 }); try { return f(d); } finally { d.close(); } };
+  const start = async (name, damage) => { const root = D.tmp(name), home = P.join(root, "home"); FS.cpSync(P.join(seed, "home"), home, { recursive: true }); for (const f of FS.readdirSync(P.join(home, "userdata"))) if (/^server-(runtime|owner)/.test(f)) FS.rmSync(P.join(home, "userdata", f), { force: true });
+    if (damage) out(`${name}: rows damaged ${db(home, (d) => damage.includes("?") ? d.prepare(damage).run(ids[B]).changes : d.prepare(damage).run().changes)}`); const a = await A.start(root, settings); await a.page.emulateMedia({ colorScheme: "light" }); return a; };
+  const text = async (a) => (await a.page.evaluate(() => document.body.innerText)).replace(/\s*\n+\s*/g, " / "), seen = async (a) => { const t = await text(a); return TITLES.filter((x) => t.includes(x)); };
+  for (const [k, damage] of Object.entries(DAMAGE)) await A.guard(k, async () => { const a = await start(k, damage); try {
+    await until(async () => (await seen(a)).length >= (k === "row" || k === "date" ? 5 : 6), 15_000); await sleep(1500); const s = await seen(a), t = await text(a);
+    out(`RESULT ${k}: listed ${s.length} of 6, missing ${TITLES.filter((x) => !s.includes(x)).join(", ") || "none"}; still connecting ${/Still connecting/i.test(t)} | ${t.slice(0, 260)}`); await D.png(`${D.LABEL}-win-${k}`, await a.page.screenshot());
+    if (k !== "row" || !s.length) return; await a.go(`#/${a.environmentId}/${ids["Pricing page"]}`); const c = a.page.locator('[contenteditable="true"]').filter({ visible: true }).last(); await c.click(); await a.page.keyboard.insertText("What is left?"); await sleep(400); await a.page.keyboard.press("Enter"); const ok = await until(() => W.recs(a.home, "runs", ids["Pricing page"]).filter((r) => r.status === "completed").length === 2, 20_000); out(`RESULT ${k}: a new message in a healthy thread was answered ${!!ok}`);
+  } finally { await a.close(); } });
+  // the app is open, the thread breaks while it is changed, then healthy ones change; "together" sends all four changes at once
+  for (const [k, damage, together] of [["row", DAMAGE.row, false], ["date", DAMAGE.date, false], ["provider", DAMAGE.provider, false], ["row", DAMAGE.row, true]]) await A.guard(`live ${k}`, async () => { const name = `live-${k}${together ? "-together" : ""}`, a = await start(name, null); let subs = 0, deleted = 0; try {
+    a.page.on("websocket", (w) => { w.on("framesent", (f) => { if (/subscribeShell/i.test(String(f.payload))) subs++; }); w.on("framereceived", (f) => { const x = String(f.payload); if (/thread\.removed/.test(x) && /"deleted":true/.test(x)) deleted++; }); }); await a.page.reload(); await until(async () => (await seen(a)).length === 6, 15_000); await sleep(1500);
+    const settle = (t) => M.cliAsync(a.home, ["thread", "settle", ids[t]]), see = async (w) => { const t = await text(a); out(`RESULT ${name}, ${w}: ${t.match(/.{0,200}Settled.{0,160}/)?.[0] ?? t.slice(0, 300)} | listed ${(await seen(a)).length} | subscriptions ${subs}, deletions sent ${deleted}`); };
+    await see("open"); db(a.home, (d) => d.exec(`create trigger zz_damage after update on ${X}threads when new.thread_id='${ids[B]}' and json_valid(new.payload_json) begin ${damage.replace("?", `'${ids[B]}'`)}; end`));
+    const list = together ? [["Pricing page", B, "Release notes", "Search box"]] : [[B], ["Pricing page"]]; for (const g of list) { const r = await Promise.all(g.map(settle)); await sleep(3000); await see(`after settling ${g.join(" + ")} (exit ${r.map((x) => x.code).join()})`); }
+    await D.png(`${D.LABEL}-win-${name}`, await a.page.screenshot()); await a.page.reload(); await sleep(5000); await see("after a reload"); const l = a.log(); out(`${name}: uncaught ${(l.match(/uncaught|unhandled/gi) ?? []).length}`);
+  } finally { await a.close(); } });
+  out("done");
+}, 1_800_000);
